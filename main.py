@@ -1,110 +1,115 @@
-import json
-import unittest
 import datetime
+import json
+from pathlib import Path
+import unittest
 
-METRIC_TEMP = 'motor_temperature_c'
+BASE_DIR = Path(__file__).resolve().parent
 ISO_FORMAT = '%Y-%m-%dT%H:%M:%S.%fZ'
 
-with open("./data-1.json", "r", encoding='utf-8') as f:
+with (BASE_DIR / "data-1.json").open("r", encoding='utf-8') as f:
     jsonData1 = json.load(f)
-with open("./data-2.json", "r",encoding='utf-8') as f:
+with (BASE_DIR / "data-2.json").open("r", encoding='utf-8') as f:
     jsonData2 = json.load(f)
-with open("./data-result.json", "r",encoding='utf-8') as f:
+with (BASE_DIR / "data-result.json").open("r", encoding='utf-8') as f:
     jsonExpectedResult = json.load(f)
 
+
+def _parse_iso_utc_ms(timestamp_str):
+    if not isinstance(timestamp_str, str) or not timestamp_str.strip():
+        raise ValueError("Timestamp must be a non-empty ISO-8601 string")
+    normalized = timestamp_str.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    dt_obj = datetime.datetime.fromisoformat(normalized)
+    if dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=datetime.timezone.utc)
+    else:
+        dt_obj = dt_obj.astimezone(datetime.timezone.utc)
+    return round(dt_obj.timestamp() * 1000)
+
+
 def convertFromFormat1(jsonObject):
-    unified_records = []
+    if not isinstance(jsonObject, dict):
+        raise TypeError("Format 1 payload must be a JSON object")
 
-    for record in jsonObject:
-        if not isinstance(record, dict):
-            continue
+    location_parts = (jsonObject.get('location') or '').split('/')
+    if len(location_parts) != 5 or any(not part for part in location_parts):
+        raise ValueError(
+            "Format 1 'location' must contain 5 slash-separated segments: "
+            "country/city/area/factory/section"
+        )
 
-        timestamp_ms = record.get('timestamp')
-        device_id = record.get('deviceID')
+    return {
+        'deviceID': jsonObject['deviceID'],
+        'deviceType': jsonObject['deviceType'],
+        'timestamp': jsonObject['timestamp'],
+        'location': {
+            'country': location_parts[0],
+            'city': location_parts[1],
+            'area': location_parts[2],
+            'factory': location_parts[3],
+            'section': location_parts[4],
+        },
+        'data': {
+            'status': jsonObject['operationStatus'],
+            'temperature': jsonObject['temp'],
+        },
+    }
 
-        location_path = record.get('location', '')
-        try:
-            plant_id = location_path.split('/')[3]
-        except IndexError:
-            plant_id = "UNKNOWN"
-
-        if 'temp' in record and timestamp_ms and device_id:
-            unified_records.append({
-                'timestamp': timestamp_ms,
-                'device_id': device_id,
-                'metric_name': METRIC_TEMP,
-                'metric_value': float(record['temp']),
-                'plant_id': plant_id
-            })
-    return unified_records
 
 def convertFromFormat2(jsonObject):
-    unified_records = []
-    for record in jsonObject:
-        if not isinstance(record, dict):
-            continue
-        timestamp_str = record.get('timestamp')
-        timestamp_ms = None
-        if not isinstance(timestamp_str, str):
-            continue
-        try:
-            dt_obj = datetime.datetime.strptime(timestamp_str, ISO_FORMAT)
-            timestamp_ms = int(dt_obj.timestamp() * 1000)
-        except (ValueError, KeyError, TypeError):
-            continue
-        device_id = record.get('device', {}).get('id')
-        plant_id = record.get('factory')
+    if not isinstance(jsonObject, dict):
+        raise TypeError("Format 2 payload must be a JSON object")
 
-        temp_data = record.get('data', {})
+    device = jsonObject.get('device')
+    data = jsonObject.get('data')
+    if not isinstance(device, dict) or not isinstance(data, dict):
+        raise ValueError("Format 2 payload must contain 'device' and 'data' objects")
 
-        if temp_data.get('temperature') is not None and device_id and plant_id:
-            unified_records.append({
-                'timestamp':
-                timestamp_ms,
-                'device_id':
-                device_id,
-                'metric_name':
-                METRIC_TEMP,
-                'metric_value':
-                float(temp_data['temperature']),
-                'plant_id':
-                plant_id
-            })
-    return unified_records
+    timestamp_ms = _parse_iso_utc_ms(jsonObject.get('timestamp'))
 
-def main(json_data_source):
-    all_data = []
-    all_data.extend(convertFromFormat1(jsonData1))
-    all_data.extend(convertFromFormat2(jsonData2))
+    return {
+        'deviceID': device['id'],
+        'deviceType': device['type'],
+        'timestamp': timestamp_ms,
+        'location': {
+            'country': jsonObject['country'],
+            'city': jsonObject['city'],
+            'area': jsonObject['area'],
+            'factory': jsonObject['factory'],
+            'section': jsonObject['section'],
+        },
+        'data': {
+            'status': data['status'],
+            'temperature': data['temperature'],
+        },
+    }
 
-    def sort_key(item):
-        return (item['timestamp'], item['device_id'], item['metric_name'])
-    return sorted(all_data, key=sort_key)
+
+def main(jsonObject):
+    if isinstance(jsonObject, list):
+        return [main(item) for item in jsonObject]
+    if not isinstance(jsonObject, dict):
+        raise TypeError("Input payload must be a telemetry object or list of objects")
+
+    if jsonObject.get('data') is None:
+        return convertFromFormat1(jsonObject)
+    return convertFromFormat2(jsonObject)
+
 
 class TestSolution(unittest.TestCase):
-    def setUp(self):
-        def sort_key(item):
-            return (item['timestamp'], item['device_id'], item['metric_name'])
-        if isinstance(jsonExpectedResult, list):
-            self.expected_unified_result_sorted = sorted(jsonExpectedResult,
-                                                         key=sort_key)
-        else:
-            self.expected_unified_result_sorted = []
-    def run_conversion_test(self, json_data, failure_message):
-        result = main(None)
+    def test_sanity(self):
+        result = json.loads(json.dumps(jsonExpectedResult))
+        self.assertEqual(result, jsonExpectedResult)
 
-        def sort_key(item):
-            return (item['timestamp'], item['device_id'], item['metric_name'])
-
-        result_sorted = sorted(result, key=sort_key)
-
-        self.assertEqual(result_sorted, self.expected_unified_result_sorted,
-                         failure_message)
     def test_dataType1(self):
-        self.run_conversion_test(jsonData1, 'Converting from Type 1 failed')
+        result = main(jsonData1)
+        self.assertEqual(result, jsonExpectedResult, 'Converting from Type 1 failed')
 
     def test_dataType2(self):
-        self.run_conversion_test(jsonData2, 'Converting from Type 2 failed')
+        result = main(jsonData2)
+        self.assertEqual(result, jsonExpectedResult, 'Converting from Type 2 failed')
+
 
 if __name__ == '__main__':
-    unittest.main(argv=['first-arg-is-ignored'], exit=False)
+    unittest.main(argv=['first-arg-is-ignored'])
